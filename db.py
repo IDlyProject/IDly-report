@@ -80,6 +80,25 @@ CREATE TABLE IF NOT EXISTS profiles (
     job TEXT,
     updated TEXT NOT NULL
 );
+-- 7일 PoC 참여(docs/poc-7day-plan.md): 안 쓰는 서비스·이탈 사유·갖고 싶은 구독권. 로그인 없이 받는다.
+-- 연락처는 구독권 지급에만 쓰고, 서비스 팀에는 services의 후기만 익명으로 넘긴다. 같은 연락처로 또 내면 그 줄에 서비스를 더한다
+CREATE TABLE IF NOT EXISTS poc_entries (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,       -- 연락처: 이메일(소문자) 또는 휴대폰 번호(숫자만). 이름은 예전 그대로
+    services TEXT NOT NULL,           -- JSON [{name, reason, instead, comeback}]
+    reward TEXT NOT NULL,             -- 받고 싶은 구독권 (기타면 적은 이름)
+    source TEXT,                      -- JSON {utm_source, utm_medium, utm_campaign, ref}
+    share_ok INTEGER NOT NULL,        -- 익명 후기의 해당 서비스 제공 동의
+    created TEXT NOT NULL
+);
+-- 서비스마다 써 봤다는 캡처 한 장 (브라우저에서 줄인 이미지, base64). 팀이 지급 전에 확인하는 데만 쓰고 서비스 팀에는 넘기지 않는다
+CREATE TABLE IF NOT EXISTS poc_proofs (
+    entry_id TEXT NOT NULL REFERENCES poc_entries(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,             -- services 배열의 순서
+    mime TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (entry_id, idx)
+);
 """
 
 
@@ -319,3 +338,38 @@ def record_payment(order_id: str, report_id: str, user_id: Optional[str], status
         _exec("UPDATE reports SET paid = ?, paid_at = ?, order_id = ? WHERE id = ?",
               (int(paid), _now() if paid else None, order_id, report_id))
     return True
+
+
+# --- 7일 PoC 참여 -------------------------------------------------------------------
+
+def add_poc_entry(email: str, services: List[Dict[str, str]], reward: str,
+                  source: Dict[str, str], share_ok: bool, proofs: List[tuple] = (), max_services: int = 0) -> bool:
+    """참여를 저장한다. email은 연락처(이메일 또는 숫자만 적은 휴대폰 번호), proofs는 서비스 순서대로 (mime, base64).
+    같은 연락처로 이미 참여했으면 새 줄을 만들지 않고 그 참여에 서비스·캡처를 이어 붙이고 구독권은 새로 적은 걸로 바꾼다
+    (구독권은 연락처당 한 번). 합친 서비스가 max_services를 넘으면 저장하지 않고 False."""
+    email = email.strip().lower()
+    old = _one("SELECT id, services FROM poc_entries WHERE email = ?", (email,))
+    if old:
+        before = json.loads(old["services"])
+        if max_services and len(before) + len(services) > max_services:
+            return False
+        _exec("UPDATE poc_entries SET services = ?, reward = ?, share_ok = ? WHERE id = ?",
+              (json.dumps(before + services, ensure_ascii=False), reward, int(share_ok), old["id"]))
+        for idx, (mime, data) in enumerate(proofs, start=len(before)):
+            _exec("INSERT INTO poc_proofs (entry_id, idx, mime, data) VALUES (?, ?, ?, ?)", (old["id"], idx, mime, data))
+        return True
+    entry_id = secrets.token_urlsafe(9)
+    _exec("INSERT INTO poc_entries (id, email, services, reward, source, share_ok, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          (entry_id, email, json.dumps(services, ensure_ascii=False), reward,
+           json.dumps(source, ensure_ascii=False), int(share_ok), _now()))
+    for idx, (mime, data) in enumerate(proofs):
+        _exec("INSERT INTO poc_proofs (entry_id, idx, mime, data) VALUES (?, ?, ?, ?)", (entry_id, idx, mime, data))
+    return True
+
+
+def poc_proof(entry_id: str, idx: int) -> Optional[Dict[str, Any]]:
+    return _one("SELECT mime, data FROM poc_proofs WHERE entry_id = ? AND idx = ?", (entry_id, idx))
+
+
+def poc_entries() -> List[Dict[str, Any]]:
+    return _all("SELECT * FROM poc_entries ORDER BY created")

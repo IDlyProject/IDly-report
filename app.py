@@ -291,13 +291,270 @@ def office_inquiry(body: OfficeInquiry, request: Request):
     return Response(status_code=204)
 
 
+# --- 7일 PoC 참여 (docs/poc-7day-plan.md 실험 A) -----------------------------------
+# 써 보고 싶었던 구독권: 월 1만 원 이하면 무엇이든 직접 적는다. 가장 많이 고른 1위 구독권 하나만, 그걸 고른 사람 모두에게 준다.
+# 아래는 빨리 고르라고 보여 주는 예시일 뿐이다 (가격은 팀이 확인해서 POC_REWARDS로 바꾼다)
+POC_REWARDS = tuple(r.strip() for r in os.getenv(
+    "POC_REWARDS", "네이버플러스 멤버십,쿠팡 와우,밀리의서재,넷플릭스 광고형,티빙 광고형,왓챠,배민클럽,굿노트").split(",") if r.strip())
+POC_REWARD_CAP = int(os.getenv("POC_REWARD_CAP", "10000"))  # 월 요금 상한 (원). 화면 안내에만 쓰고, 넘는지는 팀이 지급 전에 확인한다
+# 참여 마감 (한국 시간). 지나면 참여를 받지 않고, 화면은 카운트다운 대신 마감 안내를 보여 준다
+POC_DEADLINE = datetime.fromisoformat(os.getenv("POC_DEADLINE", "2026-12-06T23:59:00+09:00"))
+POC_MIN_SERVICES = 1  # 서비스 하나만 적어도 참여된다. 여러 번 내도 되지만 구독권은 연락처당 한 번 (사용자 결정 12/2)
+POC_MAX_SERVICES = 10
+POC_REASON_MIN = 20  # 성의 없는 후기를 거르는 기준 (기획안 리스크 대응: 서비스당 최소 20자)
+POC_LIMIT = 30  # IP당 시간당. 학교·카페 와이파이는 여러 명이 한 IP를 쓰므로 넉넉하게 둔다
+POC_PROOF_MAX = 1_500_000  # 캡처 한 장 최대 크기 (바이트). 브라우저가 1280px JPEG로 줄여 보내므로 보통 300KB 안쪽
+POC_PROOF_MAGIC = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG", "image/webp": b"RIFF"}
+POC_WINDOW = 60 * 60
+# 응답 CSV를 내려받을 때 쓰는 비밀 값. 비어 있으면 내려받기를 막는다
+POC_ADMIN_TOKEN = os.getenv("POC_ADMIN_TOKEN", "").strip()
+_poc_buckets: Dict[str, tuple[int, float]] = {}
+_poc_lock = threading.Lock()
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class PocService(BaseModel):
+    name: str
+    reason: str
+    instead: str = ""
+    comeback: str = ""
+    proof: str = ""  # 써 봤다는 캡처: data:image/jpeg;base64,... (브라우저에서 줄여서 보낸다)
+
+
+class PocEntry(BaseModel):
+    services: list[PocService]
+    reward: str
+    reward_other: str = ""
+    contact_type: str = "email"  # "email" | "phone": 구독권 받을 곳
+    email: str  # 연락처 값. 이름은 예전 그대로 두고 전화번호도 여기로 받는다
+    privacy: bool = False
+    share: bool = False
+    source: Dict[str, str] = {}
+    website: str = ""  # 봇 거르는 숨은 칸
+
+
+def _one_line(value: str, limit: int) -> str:
+    return " ".join(value.split())[:limit]
+
+
+def _proof(value: str, name: str) -> tuple:
+    """data URL 캡처를 확인해 (mime, base64)로. 이미지가 아니거나 너무 크면 거절한다."""
+    import base64
+    import binascii
+    head, _, data = value.partition(",")
+    mime = head.removeprefix("data:").removesuffix(";base64")
+    if not head.endswith(";base64") or mime not in POC_PROOF_MAGIC:
+        raise ApiError(400, f"'{name}'를 써 봤다는 캡처를 붙여 주세요.")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError(400, f"'{name}' 캡처를 읽지 못했어요. 다른 이미지로 붙여 주세요.")
+    if len(raw) > POC_PROOF_MAX:
+        raise ApiError(400, f"'{name}' 캡처가 너무 커요. 다른 이미지로 붙여 주세요.")
+    if not raw.startswith(POC_PROOF_MAGIC[mime]):
+        raise ApiError(400, f"'{name}' 캡처를 읽지 못했어요. 다른 이미지로 붙여 주세요.")
+    return mime, data
+
+
+POC_PHONE_RE = re.compile(r"^01[016789]\d{7,8}$")
+
+
+def _poc_contact(kind: str, value: str) -> str:
+    """구독권 받을 연락처를 저장할 꼴로. 이메일은 소문자, 전화번호는 숫자만 (010-1234-5678 → 01012345678)."""
+    value = value.strip()
+    if kind == "phone":
+        digits = re.sub(r"[\s\-.()]", "", value).removeprefix("+82")
+        if digits.startswith("10"):
+            digits = "0" + digits
+        if not POC_PHONE_RE.match(digits):
+            raise ApiError(400, "구독권을 받을 휴대폰 번호를 확인해 주세요.")
+        return digits
+    if len(value) > 254 or not EMAIL_RE.match(value):
+        raise ApiError(400, "구독권을 받을 이메일을 확인해 주세요.")
+    return value.lower()
+
+
+@app.post("/api/poc", status_code=204)
+def poc_entry(body: PocEntry, request: Request):
+    """PoC 참여를 저장한다. 로그인 없이 받는다. 같은 연락처로 또 내면 그 참여에 서비스를 더한다
+    (기록이 연락처당 하나라 구독권도 한 번만 간다)."""
+    if body.website:
+        return Response(status_code=204)
+    if datetime.now(timezone.utc) >= POC_DEADLINE:
+        raise ApiError(410, "참여가 마감됐어요. 관심 가져 주셔서 고마워요.")
+    services = []
+    proofs = []
+    for s in body.services:
+        name = _one_line(s.name, 50)
+        if not name:
+            continue
+        reason = _one_line(s.reason, 300)
+        if len(reason) < POC_REASON_MIN:
+            raise ApiError(400, f"'{name}'에서 실망했던 점을 {POC_REASON_MIN}자 이상 적어 주세요.")
+        proofs.append(_proof(s.proof, name))
+        services.append({"name": name, "reason": reason,
+                         "instead": _one_line(s.instead, 100), "comeback": _one_line(s.comeback, 300)})
+    if len({s["name"].lower() for s in services}) < POC_MIN_SERVICES:
+        raise ApiError(400, f"서로 다른 서비스를 {POC_MIN_SERVICES}개 이상 적어 주세요.")
+    if len(services) > POC_MAX_SERVICES:
+        raise ApiError(400, f"서비스는 {POC_MAX_SERVICES}개까지 적을 수 있어요.")
+    # 예시에서 골랐으면 reward, 직접 적었으면 reward_other에 이름이 온다
+    reward = _one_line(body.reward_other if body.reward in ("", "직접 적기") else body.reward, 40)
+    if not reward:
+        raise ApiError(400, "써 보고 싶었던 구독권을 골라 주거나 적어 주세요.")
+    contact = _poc_contact(body.contact_type, body.email)
+    if not body.privacy or not body.share:
+        raise ApiError(400, "필수 동의 두 가지에 체크해 주세요.")
+    source = {k: _one_line(str(v), 100) for k, v in body.source.items()
+              if k in ("utm_source", "utm_medium", "utm_campaign", "utm_content", "ref")}
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _poc_lock:
+        count, reset_at = _poc_buckets.get(ip, (0, now + POC_WINDOW))
+        if now >= reset_at:
+            count, reset_at = 0, now + POC_WINDOW
+        if count >= POC_LIMIT:
+            raise ApiError(429, "잠시 후 다시 시도해 주세요.")
+        _poc_buckets[ip] = (count + 1, reset_at)
+    if not db.add_poc_entry(contact, services, reward, source, body.share, proofs, max_services=POC_MAX_SERVICES):
+        raise ApiError(400, f"한 연락처로 적을 수 있는 서비스는 모두 {POC_MAX_SERVICES}개까지예요.")
+    _poc_rank_cache["data"] = None  # 방금 참여한 사람이 랭킹에 바로 반영된 걸 보게
+    return Response(status_code=204)
+
+
+POC_RANK_SIZE = 40  # 가로 띠는 위 10개, 전체 순위 시트는 40위까지
+POC_RANK_MIN = 1  # 아래 목록에 없는 새 서비스도 한 명이 적으면 바로 올린다 (사용자 요청). 장난 입력은 증빙 캡처·후기 20자로 거른다
+_poc_rank_cache: Dict[str, Any] = {"at": 0.0, "data": None}
+
+# 처음부터 순위에 올려 두는 서비스: 국내 20~30대가 많이 쓰는 구독 서비스 (순서는 팀 추정, 같은 후기 수일 때 이 순서로 놓인다).
+# (보여 줄 이름, 로고를 가져올 도메인, 같은 서비스로 셀 다른 표기들)
+POC_POPULAR = (
+    ("유튜브 프리미엄", "youtube.com", ("유튜브", "youtube", "youtubepremium", "유튜브뮤직")),
+    ("넷플릭스", "netflix.com", ("netflix",)),
+    ("쿠팡 와우", "coupang.com", ("쿠팡", "쿠팡와우멤버십", "로켓와우", "coupang")),
+    ("배민클럽", "baemin.com", ("배달의민족", "배민", "배민클럽")),
+    ("티빙", "tving.com", ("tving",)),
+    ("쿠팡플레이", "coupangplay.com", ("coupangplay",)),
+    ("네이버플러스 멤버십", "naver.com", ("네이버플러스", "네이버멤버십", "naverplus")),
+    ("디즈니+", "disneyplus.com", ("디즈니플러스", "disney+", "disneyplus")),
+    ("챗GPT", "chatgpt.com", ("chatgpt", "챗지피티", "chatgptplus", "openai")),
+    ("멜론", "melon.com", ("melon",)),
+    ("스포티파이", "spotify.com", ("spotify",)),
+    ("웨이브", "wavve.com", ("wavve",)),
+    ("왓챠", "watcha.com", ("watcha", "왓챠피디아")),
+    ("밀리의서재", "millie.co.kr", ("밀리", "millie")),
+    ("리디", "ridibooks.com", ("리디북스", "리디셀렉트", "ridi")),
+    ("노션", "notion.so", ("notion", "노션플러스")),
+    ("캡컷", "capcut.com", ("capcut",)),
+    ("굿노트", "goodnotes.com", ("goodnotes",)),
+    ("듀오링고", "duolingo.com", ("duolingo",)),
+    ("클래스101", "class101.net", ("class101",)),
+    ("지니뮤직", "genie.co.kr", ("지니", "genie")),
+    ("컬리멤버스", "kurly.com", ("컬리", "마켓컬리", "kurly")),
+    ("요기요", "yogiyo.co.kr", ("yogiyo", "요기패스")),
+    ("야놀자", "yanolja.com", ("yanolja",)),
+)
+
+
+def _service_key(name: str) -> str:
+    return re.sub(r"\s+", "", name).lower()
+
+
+_POPULAR_BY_KEY: Dict[str, int] = {}
+for _i, (_name, _domain, _aliases) in enumerate(POC_POPULAR):
+    for _alias in (_name, *_aliases):
+        _POPULAR_BY_KEY[_service_key(_alias)] = _i
+
+
+@app.get("/api/poc/ranking")
+def poc_ranking():
+    """참여자가 많이 적은 서비스 순위. 서비스 이름·로고 도메인·적은 사람 수만 보여 준다 (후기·이메일은 내보내지 않는다).
+    많이 쓰는 서비스(POC_POPULAR)는 0명이어도 처음부터 올려 둔다. 한 사람이 같은 서비스를 두 번 적어도 한 번으로 센다.
+    1분 동안 같은 결과를 돌려준다."""
+    now = time.monotonic()
+    if _poc_rank_cache["data"] is not None and now - _poc_rank_cache["at"] < 60:
+        return _poc_rank_cache["data"]
+    counts: Dict[str, int] = {}
+    spellings: Dict[str, Dict[str, int]] = {}
+    entries = db.poc_entries()
+    for e in entries:
+        seen = set()
+        for s in json.loads(e["services"]):
+            raw = _service_key(s["name"])
+            if not raw:
+                continue
+            # 많이 쓰는 서비스는 다른 표기도 한곳으로 모은다
+            key = f"#{_POPULAR_BY_KEY[raw]}" if raw in _POPULAR_BY_KEY else raw
+            if key in seen:
+                continue
+            seen.add(key)
+            counts[key] = counts.get(key, 0) + 1
+            spellings.setdefault(key, {})
+            spellings[key][s["name"]] = spellings[key].get(s["name"], 0) + 1
+    rows = []
+    for i, (name, domain, _) in enumerate(POC_POPULAR):
+        rows.append({"name": name, "domain": domain, "count": counts.get(f"#{i}", 0), "order": i})
+    for key, n in counts.items():
+        if key.startswith("#") or n < POC_RANK_MIN:
+            continue
+        # 같은 서비스를 다르게 적었으면(띄어쓰기·대소문자) 가장 많이 쓴 표기로 보여 준다
+        name = max(spellings[key].items(), key=lambda kv: (kv[1], kv[0]))[0]
+        rows.append({"name": name, "domain": "", "count": n, "order": len(POC_POPULAR)})
+    rows.sort(key=lambda r: (-r["count"], r["order"], r["name"]))
+    data = {
+        "participants": len(entries),
+        "services": [{"name": r["name"], "domain": r["domain"], "count": r["count"]} for r in rows[:POC_RANK_SIZE]],
+    }
+    _poc_rank_cache.update(at=now, data=data)
+    return data
+
+
+def _poc_admin(token: str) -> None:
+    if not POC_ADMIN_TOKEN or not secrets.compare_digest(token, POC_ADMIN_TOKEN):
+        raise ApiError(404, "Not Found")
+
+
+@app.get("/api/poc/proof/{entry_id}/{idx}")
+def poc_proof(entry_id: str, idx: int, token: str = ""):
+    """지급 전 확인용 캡처 보기. POC_ADMIN_TOKEN을 알아야 열린다."""
+    import base64
+    _poc_admin(token)
+    proof = db.poc_proof(entry_id, idx)
+    if not proof:
+        raise ApiError(404, "Not Found")
+    return Response(base64.b64decode(proof["data"]), media_type=proof["mime"],
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/poc/export")
+def poc_export(request: Request, token: str = ""):
+    """집계용 CSV (서비스 한 줄에 한 행). POC_ADMIN_TOKEN을 알아야 받는다."""
+    _poc_admin(token)
+    import csv
+    from urllib.parse import quote
+    import io
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["entry_id", "created", "email", "reward", "share_ok", "utm_source", "utm_medium", "utm_campaign",
+                "service", "reason", "instead", "comeback", "proof_url"])
+    for e in db.poc_entries():
+        src = json.loads(e["source"] or "{}")
+        for idx, s in enumerate(json.loads(e["services"])):
+            proof_url = f"{str(request.base_url).rstrip('/')}/api/poc/proof/{e['id']}/{idx}?token={quote(token)}"
+            w.writerow([e["id"], e["created"], e["email"], e["reward"], e["share_ok"], src.get("utm_source", ""),
+                        src.get("utm_medium", ""), src.get("utm_campaign", ""),
+                        s["name"], s["reason"], s["instead"], s["comeback"], proof_url])
+    return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=idly-poc.csv"})
+
+
 def _feedback_screen(path: str) -> str:
     screen = path.split("?", 1)[0].lstrip("#")
     if screen.startswith("r="):
         return "리포트"
     return {
         "": "시작 화면", "/": "시작 화면", "home": "홈", "connect": "메일 연결",
-        "help": "도움말", "sample": "샘플 리포트", "about": "선택 정보",
+        "help": "도움말", "sample": "샘플 리포트", "join": "이벤트 참여", "event": "이벤트 안내", "about": "선택 정보",
     }.get(screen, screen or "(미제공)")
 
 
@@ -592,7 +849,9 @@ def _open(report: "Report") -> bool:
 @app.get("/api/config")
 def config():
     return {**prices(), "payment_mode": PAYMENT_MODE, "sample": SAMPLE_ENABLED, "debug": DEBUG, "ga_id": GA_ID, "meta_pixel_id": META_PIXEL_ID,
-            "contact_email": BUSINESS["email"], "business": BUSINESS, "profile_options": PROFILE_OPTIONS}
+            "contact_email": BUSINESS["email"], "business": BUSINESS, "profile_options": PROFILE_OPTIONS,
+            "poc": {"rewards": POC_REWARDS, "min_services": POC_MIN_SERVICES, "max_services": POC_MAX_SERVICES, "reason_min": POC_REASON_MIN, "reward_cap": POC_REWARD_CAP,
+                    "deadline": POC_DEADLINE.isoformat()}}
 
 
 @app.get("/api/providers/detect")

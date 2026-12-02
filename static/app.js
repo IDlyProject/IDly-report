@@ -146,16 +146,46 @@ window.addEventListener("unhandledrejection", (e) =>
   console.error("[IDly] 처리되지 않은 오류", e.reason),
 );
 
+// 휴대폰 이벤트 팝업: 폰 너비에서 랜딩을 열면 한 번 띄운다. '오늘 하루 보지 않기'면 그날은 안 띄운다
+const EV_POP_KEY = "idly_ev_pop_hide";
+let evPopSeen = false;
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+function maybeShowEventPop() {
+  if (evPopSeen || pocClosed() || !matchMedia("(max-width: 40rem)").matches) return;
+  if ($("#intro").hidden) return;
+  try {
+    if (localStorage.getItem(EV_POP_KEY) === todayKey()) return;
+  } catch {}
+  evPopSeen = true;
+  track("event_pop_view");
+  openLayer($("#ev-pop"), $("#ev-pop-close"));
+}
+function closeEventPop(hideToday) {
+  if (hideToday) {
+    try {
+      localStorage.setItem(EV_POP_KEY, todayKey());
+    } catch {}
+  }
+  closeLayer($("#ev-pop"));
+}
+
 function show(id) {
   document
     .querySelectorAll(".screen")
     .forEach((el) => (el.hidden = el.id !== id));
   // 시작 화면(랜딩)과 리포트는 앱 컬럼을 벗어나 넓게 쓴다 (landing.css, style.css)
   if (id !== "report" && !$("#pay-sheet").hidden) closeLayer($("#pay-sheet"));
-  document.body.classList.toggle("is-landing", id === "intro");
-  document.body.classList.toggle("is-wide", id === "intro" || $(`#${id}`).classList.contains("bg-gradient"));
+  // 이벤트 안내(#event)는 랜딩과 같은 넓은 화면을 쓴다
+  const landingLike = id === "intro" || id === "event";
+  document.body.classList.toggle("is-landing", landingLike);
+  document.body.classList.toggle("is-wide", landingLike || $(`#${id}`).classList.contains("bg-gradient"));
   // 랜딩에서 로그인했거나 로그인 없이 쓰는 중이면 '내 리포트'로 가는 길을 보여 준다
   if (id === "intro") document.querySelectorAll("[data-my]").forEach((a) => (a.hidden = !signedIn()));
+  if (id === "intro") setTimeout(maybeShowEventPop, 500);
+  else if (!$("#ev-pop").hidden) closeLayer($("#ev-pop"));
   // 계정으로 로그인하지 않았으면(로그인 없이 쓰는 중이어도) 랜딩 위에 '로그인'을 보여 준다
   if (id === "intro") document.querySelectorAll("[data-login-link]").forEach((a) => (a.hidden = !!me.user));
   window.scrollTo(0, 0);
@@ -1043,6 +1073,509 @@ function renderOffice() {
   show("office");
 }
 
+// --- 7일 PoC 참여 (docs/poc-7day-plan.md 실험 A) -----------------------------------
+// 로그인 없이 연다. 서비스 줄(이름·이유·대체·바뀌었으면)을 최소 개수만큼 그려 두고 더 늘릴 수 있다.
+// 구독권은 자유 입력, 받을 곳은 이메일과 휴대폰 번호 중 고른다.
+// 어디서 왔는지(UTM)는 처음 들어온 주소에서 읽어 이 탭에 기억해 두고 참여할 때 같이 보낸다
+
+const JOIN_SOURCE_KEY = "idly_join_source";
+function rememberSource() {
+  const params = new URLSearchParams(location.search);
+  const source = {};
+  for (const key of ["utm_source", "utm_medium", "utm_campaign", "utm_content", "ref"]) {
+    if (params.get(key)) source[key] = params.get(key).slice(0, 100);
+  }
+  try {
+    if (Object.keys(source).length) sessionStorage.setItem(JOIN_SOURCE_KEY, JSON.stringify(source));
+  } catch {}
+}
+
+function joinSource() {
+  try {
+    return JSON.parse(sessionStorage.getItem(JOIN_SOURCE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+// 써 봤다는 캡처 한 장: 고르면 브라우저에서 긴 변 1280px JPEG로 줄여 holder.proof에 data URL로 둔다 (단계 3)
+const PROOF_SIDE = 1280;
+let proofSeq = 0;
+
+function proofField(row) {
+  const wrap = el("div", "field join-proof");
+  wrap.append(el("span", "field-label", "써 봤다는 캡처 한 장"));
+  const input = el("input");
+  input.type = "file";
+  input.accept = "image/*";
+  input.hidden = true;
+  input.name = "proof";
+  const pick = el("button", "join-proof-pick", "캡처 붙이기");
+  pick.type = "button";
+  pick.setAttribute("aria-describedby", `join-proof-hint-${proofSeq}`);
+  const preview = el("img", "join-proof-thumb");
+  preview.alt = "";
+  preview.hidden = true;
+  const hint = el("span", "field-hint", "결제 내역, 가입·구독 메일, 앱의 내 계정 화면 중 하나면 돼요. 이름·카드번호는 가려도 괜찮아요.");
+  hint.id = `join-proof-hint-${proofSeq++}`;
+  pick.addEventListener("click", () => input.click());
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file) return;
+    pick.disabled = true;
+    pick.textContent = "줄이는 중…";
+    try {
+      row.proof = await shrinkImage(file);
+      preview.src = row.proof;
+      preview.hidden = false;
+      pick.textContent = "다른 캡처로 바꾸기";
+      showError("#join-error", "");
+    } catch {
+      row.proof = "";
+      preview.hidden = true;
+      pick.textContent = "캡처 붙이기";
+      showError("#join-error", "이미지를 읽지 못했어요. 다른 캡처로 붙여 주세요.");
+    } finally {
+      pick.disabled = false;
+      input.value = "";
+      renderJoinReady(); // 줄이기가 끝난 뒤에야 캡처가 생기므로 여기서 버튼 색을 다시 정한다
+    }
+  });
+  const line = el("div", "join-proof-line");
+  line.append(pick, preview);
+  wrap.append(input, line, hint);
+  return wrap;
+}
+
+async function shrinkImage(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, PROOF_SIDE / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.75);
+}
+
+// --- 참여 단계 (피그마 'image 10·11': 한 화면에 질문 하나, 아래 꽉 찬 버튼) ---
+const JOIN_STEPS = 5;
+let joinStep = 1;
+let joinContact = "email";
+let joinProofBox = null; // 단계 3의 캡처 칸. proof는 여기에 붙는다
+let joinKeep = null; // 참여를 마치면 구독권·연락처를 기억해 두고 '다른 서비스 후기도 남기기'에 채운다
+
+function joinForm() {
+  return $("#join-form");
+}
+
+function joinReasonLen() {
+  return joinForm().reason.value.replace(/\s+/g, " ").trim().length;
+}
+
+function joinPhoneOk(value) {
+  return /^01[016789]\d{7,8}$/.test(value.replace(/[\s\-.()]/g, "").replace(/^\+82/, "0").replace(/^00/, "0"));
+}
+
+// 지금 단계에서 막히는 이유. 없으면 "" (버튼을 진하게 칠하는 데도 쓴다)
+function joinStepProblem(step) {
+  const form = joinForm();
+  const reasonMin = config.poc?.reason_min || 20;
+  const name = form.name.value.trim();
+  if (step === 1 && !name) return ["써 봤던 서비스 이름을 적어 주세요.", form.name];
+  if (step === 2 && joinReasonLen() < reasonMin) return [`'${name}'에서 실망했던 점을 ${reasonMin}자 이상 적어 주세요.`, form.reason];
+  if (step === 3 && !joinProofBox?.proof) return [`'${name}'를 써 봤다는 캡처를 붙여 주세요.`, joinProofBox?.querySelector(".join-proof-pick")];
+  if (step === 4 && !form.reward_other.value.trim()) return ["받고 싶은 구독권 이름을 적어 주세요.", form.reward_other];
+  if (step === 5) {
+    const contact = form.email.value.trim();
+    if (joinContact === "phone" ? !joinPhoneOk(contact) : !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(contact))
+      return [joinContact === "phone" ? "구독권을 받을 휴대폰 번호를 확인해 주세요." : "구독권을 받을 이메일을 확인해 주세요.", form.email];
+    if (!form.privacy.checked || !form.share.checked) return ["필수 동의 두 가지에 체크해 주세요.", null];
+  }
+  return null;
+}
+
+function joinFail(message, focus) {
+  clearJoinFieldError();
+  showError("#join-error", message);
+  if (!focus) return;
+  const field = focus.closest(".field") || focus.closest(".join-step") || focus.parentElement;
+  const note = el("p", "error field-error", message);
+  note.id = "join-field-error";
+  note.setAttribute("role", "alert");
+  field.append(note);
+  focus.setAttribute("aria-invalid", "true");
+  focus.setAttribute("aria-describedby", [focus.getAttribute("aria-describedby"), note.id].filter(Boolean).join(" "));
+  focus.focus();
+}
+
+// 버튼은 누를 수 있게 두고(누르면 이유를 알려 준다), 아직 못 넘어가면 회색으로만 칠한다
+function renderJoinReady() {
+  const ready = !joinStepProblem(joinStep) && !pocClosed();
+  $("#join-next").classList.toggle("is-wait", !ready);
+  $("#join-send").classList.toggle("is-wait", !ready);
+  const count = $("#join-reason-count");
+  const min = config.poc?.reason_min || 20;
+  const n = joinReasonLen();
+  count.textContent = n >= min ? `${n}자` : `${n}/${min}자 이상`;
+  count.classList.toggle("ok", n >= min);
+}
+
+function showJoinStep(step, focus = true) {
+  joinStep = step;
+  document.querySelectorAll("#join-form .join-step").forEach((sec) => (sec.hidden = Number(sec.dataset.step) !== step));
+  $("#join-step-no").textContent = `${step}/${JOIN_STEPS}`;
+  $("#join-bar").style.width = `${(step / JOIN_STEPS) * 100}%`;
+  const name = joinForm().name.value.trim();
+  document.querySelectorAll("[data-join-svc]").forEach((x) => (x.textContent = name || "그 서비스"));
+  $("#join-next").hidden = step === JOIN_STEPS;
+  $("#join-send").hidden = step !== JOIN_STEPS;
+  clearJoinFieldError();
+  showError("#join-error", "");
+  renderJoinReady();
+  renderJoinClosed();
+  window.scrollTo(0, 0);
+  if (!focus) return;
+  const first = document.querySelector(`#join-form .join-step[data-step="${step}"]`).querySelector("input:not([type=radio]):not([type=checkbox]), textarea");
+  if (first && step !== 5) first.focus({ preventScroll: true });
+  else $(`#join-s${step}-h`).focus?.({ preventScroll: true });
+}
+
+function nextJoinStep() {
+  const problem = joinStepProblem(joinStep);
+  if (problem) return joinFail(...problem);
+  track("join_step", { step: joinStep });
+  showJoinStep(joinStep + 1);
+}
+
+// 구독권 받을 곳: 이메일 / 휴대폰 번호. 같은 칸(name=email)을 쓰고 키보드·자동완성·안내만 바꾼다
+function setJoinContact(kind, keepValue = false) {
+  const form = joinForm();
+  if (joinContact !== kind && !keepValue) form.email.value = "";
+  joinContact = kind;
+  const phone = kind === "phone";
+  form.querySelector(`[name=contact_type][value=${kind}]`).checked = true;
+  form.email.type = phone ? "tel" : "email";
+  form.email.inputMode = phone ? "tel" : "email";
+  form.email.autocomplete = phone ? "tel" : "email";
+  form.email.placeholder = phone ? "010-1234-5678" : "you@example.com";
+  $("#join-contact-icon").src = phone ? "/static/assets/ic-phone.svg" : "/static/assets/ic-at.svg";
+}
+
+let joinPrefill = null;
+let ranking = { participants: 0, services: [] };
+const RANK_SHOW_TOTAL = 10; // 참여자가 이만큼은 돼야 '○명 참여'를 보여 준다 (너무 적으면 오히려 비어 보인다)
+
+async function loadRanking() {
+  try {
+    ranking = await api("/api/poc/ranking");
+  } catch {
+    return;
+  }
+  renderRanking();
+}
+
+// 앱스토어 차트처럼: 가로 띠(.rank-track)는 위 10개를 두 번 이어 붙여 끊김 없이 흐르게 하고, 띠를 누르면 전체 순위 시트를 연다
+const RANK_STRIP = 10;
+const serviceKey = (name) => name.replace(/\s+/g, "").toLowerCase();
+
+// 앱 아이콘 자리: 서버가 도메인을 준 서비스(많이 쓰는 서비스)는 그 사이트의 로고를, 못 불러오거나 도메인이 없으면 첫 글자 타일을 둔다.
+// 글자 타일 색은 이름으로 정해서 늘 같다
+const LOGO_URL = (domain) => `https://www.google.com/s2/favicons?sz=128&domain=${encodeURIComponent(domain)}`;
+
+function serviceIcon(name, domain) {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  const letter = [...name.trim()][0] || "?";
+  const icon = el("span", `rank-icon tone-${h % 5}`, domain ? "" : letter);
+  icon.setAttribute("aria-hidden", "true");
+  if (domain) {
+    icon.classList.add("logo");
+    const img = el("img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.src = LOGO_URL(domain);
+    img.addEventListener("error", () => {
+      icon.classList.remove("logo");
+      icon.replaceChildren(letter);
+    });
+    icon.append(img);
+  }
+  return icon;
+}
+
+// 같은 후기 수는 같은 순위 (1, 1, 1, 4 ...). '지금 1위'는 혼자 앞설 때만 붙인다 (동점이면 아직 1위가 없다)
+function rankOf(s) {
+  return 1 + ranking.services.filter((o) => o.count > s.count).length;
+}
+
+function soleLeader(s) {
+  const [first, second] = ranking.services;
+  return s === first && s.count > 0 && (!second || second.count < s.count);
+}
+
+function rankChip(s, i) {
+  // 아직 아무도 안 적었으면(0명) 1위 표시를 하지 않는다
+  const top = soleLeader(s);
+  const chip = el("span", top ? "rank-chip top" : "rank-chip");
+  chip.append(el("b", "rank-no", String(rankOf(s))), serviceIcon(s.name, s.domain), el("span", "rank-name", s.name), el("span", "rank-count", `${s.count}명`));
+  return chip;
+}
+
+function renderRanking() {
+  const has = ranking.services.length > 0;
+  $("#ld-rank").hidden = !has;
+  $("#join-rank").hidden = !has;
+  const strip = ranking.services.slice(0, RANK_STRIP);
+  for (const track of ["#ld-rank-track", "#join-rank-track"]) {
+    // 두 벌을 이어 붙이고 -50%까지 흘리면 처음 자리로 돌아온다. 몇 개 안 될 때도 띠가 비지 않게 최소 두 벌
+    const copies = strip.length < 5 ? 4 : 2;
+    $(track).replaceChildren(...Array.from({ length: copies }, () => strip.map(rankChip)).flat());
+    $(track).style.setProperty("--rank-dur", `${Math.max(16, strip.length * 4 * (copies / 2))}s`);
+  }
+  $("#ld-rank-total").textContent =
+    ranking.participants >= RANK_SHOW_TOTAL ? `${ranking.participants.toLocaleString()}명 참여 중` : "";
+  renderRankChart();
+}
+
+function renderRankChart() {
+  const filled = new Set([serviceKey($("#join-form").name.value)].filter(Boolean));
+  $("#rank-chart").replaceChildren(
+    ...ranking.services.map((s, i) => {
+      const top = soleLeader(s);
+      const li = el("li", top ? "rank-row top" : "rank-row");
+      li.append(el("b", "rank-row-no", String(rankOf(s))), serviceIcon(s.name, s.domain));
+      const body = el("div", "rank-row-body");
+      const name = el("p", "rank-row-name", s.name);
+      const meta = el("p", "rank-row-meta", top ? `후기 ${s.count}명, 지금 1위` : `후기 ${s.count}명`);
+      body.append(name, meta);
+      const added = filled.has(serviceKey(s.name));
+      const button = el("button", "rank-get", added ? "적는 중" : "후기 쓰기");
+      button.dataset.label = added ? "적는 중" : "쓰기";
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(added));
+      button.setAttribute("aria-label", `${s.name} ${added ? "적는 중" : "후기 쓰기"}`);
+      button.addEventListener("click", () => {
+        track("join_rank_click", { service: s.name, rank: i + 1, where: location.hash === "#join" ? "join" : "landing" });
+        closeLayer($("#rank-sheet"));
+        if (location.hash === "#join") return prefillService(s.name);
+        joinPrefill = s.name;
+        go("join");
+      });
+      li.append(body, button);
+      return li;
+    }),
+  );
+  $("#rank-foot").textContent =
+    ranking.participants >= RANK_SHOW_TOTAL
+      ? `${ranking.participants.toLocaleString()}명이 남긴 후기 기준이에요. 1분마다 새로 세요.`
+      : "참여한 분들의 후기 기준이에요. 1분마다 새로 세요.";
+}
+
+function openRankSheet(label) {
+  track("join_rank_open", { from: label || "" });
+  renderRankChart();
+  openLayer($("#rank-sheet"), $("#rank-close"));
+  $("#rank-chart").scrollTop = 0;
+}
+
+// 순위에서 서비스를 고르면 이름 칸을 채우고 바로 실망한 점(단계 2)으로 간다
+function prefillService(name) {
+  joinForm().name.value = name;
+  renderRankChart();
+  showJoinStep(2);
+}
+
+// 참여 마감 카운트다운: 마감 시각은 서버(config.poc.deadline)가 준다. 1초마다 [data-countdown]을 모두 고친다.
+// 화면 낭독기가 매초 읽지 않게 시간 칸은 aria-live 없이 두고, 마감 날짜는 문구로 따로 보여 준다
+let countdownTimer = null;
+
+const pocClosed = () => !!config.poc?.deadline && Date.now() >= Date.parse(config.poc.deadline);
+
+function countdownText(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(sec / 86400);
+  const pad = (n) => String(n).padStart(2, "0");
+  const hms = `${pad(Math.floor((sec % 86400) / 3600))}:${pad(Math.floor((sec % 3600) / 60))}:${pad(sec % 60)}`;
+  return d ? `${d}일 ${hms}` : hms;
+}
+
+function tickCountdown() {
+  if (!config.poc?.deadline) return;
+  const left = Date.parse(config.poc.deadline) - Date.now();
+  const closed = left <= 0;
+  document.body.classList.toggle("poc-closed", closed);
+  document.querySelectorAll("[data-countdown]").forEach((box) => {
+    box.querySelector(".poc-count-label").textContent = closed ? "참여가 마감됐어요" : "마감까지";
+    const time = box.querySelector("[data-countdown-time]");
+    time.hidden = closed;
+    const text = countdownText(left);
+    if (!time.classList.contains("poc-tiles")) time.textContent = text;
+    else if (time.dataset.text !== text) {
+      // hypevibe 카운터처럼 숫자마다 칸. 화면 낭독기에는 칸 대신 한 줄 문구를 준다
+      time.dataset.text = text;
+      time.setAttribute("aria-label", text);
+      time.replaceChildren(
+        ...[...text].map((ch) => (/\d/.test(ch) ? el("i", "poc-tile", ch) : el("span", "poc-sep", ch === " " ? "" : ch))),
+      );
+    }
+    box.classList.toggle("soon", !closed && left < 86400000);
+  });
+  if (closed) {
+    clearInterval(countdownTimer);
+    renderJoinClosed();
+  }
+}
+
+function startCountdown() {
+  clearInterval(countdownTimer);
+  tickCountdown();
+  if (!pocClosed()) countdownTimer = setInterval(tickCountdown, 1000);
+}
+
+function renderJoinClosed() {
+  if (!pocClosed() || !$("#join-done").hidden) return;
+  for (const button of [$("#join-next"), $("#join-send")]) {
+    button.disabled = true;
+    button.textContent = "참여가 마감됐어요";
+  }
+}
+
+function clearJoinFieldError() {
+  $("#join-field-error")?.remove();
+  document.querySelectorAll('#join [aria-invalid="true"]').forEach((x) => {
+    x.removeAttribute("aria-invalid");
+    const rest = (x.getAttribute("aria-describedby") || "").split(" ").filter((id) => id && id !== "join-field-error");
+    if (rest.length) x.setAttribute("aria-describedby", rest.join(" "));
+    else x.removeAttribute("aria-describedby");
+  });
+}
+
+// 흐르는 순위 띠: 멈춤 버튼(두 곳이 같이 멈춘다), 화면 밖이거나 탭이 가려지면 쉬게 한다
+let rankPaused = false;
+
+function setRankPaused(paused) {
+  rankPaused = paused;
+  document.body.classList.toggle("rank-paused", paused);
+  document.querySelectorAll("[data-rank-pause]").forEach((b) => {
+    b.setAttribute("aria-pressed", String(paused));
+    b.textContent = paused ? "재생" : "멈춤";
+    b.setAttribute("aria-label", paused ? "순위 띠 다시 흐르게" : "순위 띠 멈추기");
+  });
+}
+
+function watchRankStrips() {
+  document.querySelectorAll("[data-rank-pause]").forEach((b) => b.addEventListener("click", () => setRankPaused(!rankPaused)));
+  if (!("IntersectionObserver" in window)) return;
+  const io = new IntersectionObserver((entries) =>
+    entries.forEach((e) => e.target.classList.toggle("offscreen", !e.isIntersecting)),
+  );
+  document.querySelectorAll(".rank-marquee").forEach((m) => io.observe(m));
+}
+
+// 처음 열 때(또는 참여를 마친 뒤 다시 열 때) 칸을 비우고 1단계부터. 적던 중에 다른 화면을 봤다 돌아오면 그대로 둔다
+function resetJoin() {
+  const form = joinForm();
+  form.reset();
+  joinProofBox = el("div", "join-proof-box");
+  joinProofBox.append(proofField(joinProofBox));
+  $("#join-proof-slot").replaceChildren(joinProofBox);
+  const cap = config.poc?.reward_cap || 10000;
+  $("#join-cap").textContent = cap % 10000 ? cap.toLocaleString() : `${cap / 10000}만`;
+  setJoinContact(joinKeep?.kind || "email");
+  if (joinKeep) {
+    form.reward_other.value = joinKeep.reward;
+    form.email.value = joinKeep.contact;
+    form.privacy.checked = form.share.checked = true;
+  }
+  joinStep = 1;
+}
+
+function renderJoin() {
+  const form = joinForm();
+  if (!joinProofBox || form.hidden) resetJoin();
+  form.hidden = false;
+  $("#join-done").hidden = true;
+  $("#join-again").hidden = true;
+  $("#join-report").hidden = true;
+  $("#join-home").hidden = true;
+  document.querySelector("#join .join-head").hidden = false;
+  document.querySelector("#join .join-bar").hidden = false;
+  show("join");
+  showJoinStep(joinStep, false);
+  renderRanking();
+  if (joinPrefill) {
+    prefillService(joinPrefill);
+    joinPrefill = null;
+  }
+  loadRanking();
+}
+
+async function onJoin(event) {
+  event.preventDefault();
+  const form = event.target;
+  if (joinStep !== JOIN_STEPS) return nextJoinStep(); // 입력 칸에서 엔터를 누르면 다음 단계로
+  // 앞 단계도 다시 확인한다 (뒤로 갔다가 지웠을 수 있다)
+  for (let step = 1; step <= JOIN_STEPS; step++) {
+    const problem = joinStepProblem(step);
+    if (problem) {
+      if (step !== joinStep) showJoinStep(step, false);
+      return joinFail(...problem);
+    }
+  }
+  const contact = form.email.value.trim();
+  const reward = form.reward_other.value.trim();
+  const service = {
+    name: form.name.value.trim(),
+    reason: form.reason.value.trim(),
+    instead: form.instead.value.trim(),
+    comeback: form.comeback.value.trim(),
+    proof: joinProofBox.proof,
+  };
+  const button = $("#join-send");
+  button.disabled = true;
+  button.textContent = "보내는 중…";
+  try {
+    await api("/api/poc", {
+      method: "POST",
+      body: JSON.stringify({
+        services: [service],
+        reward: "",
+        reward_other: reward,
+        contact_type: joinContact,
+        email: contact,
+        privacy: form.privacy.checked,
+        share: form.share.checked,
+        source: joinSource(),
+        website: form.website.value,
+      }),
+    });
+    track("join_complete", { services: 1, reward, contact: joinContact, again: !!joinKeep });
+    joinKeep = { reward, contact, kind: joinContact };
+    loadRanking();
+    form.hidden = true;
+    document.querySelector("#join .join-head").hidden = true;
+    document.querySelector("#join .join-bar").hidden = true;
+    $("#join-done").hidden = false;
+    button.hidden = true;
+    $("#join-again").hidden = false;
+    $("#join-report").hidden = false;
+    $("#join-home").hidden = false;
+    window.scrollTo(0, 0);
+  } catch (err) {
+    showError("#join-error", err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "참여하기";
+    renderJoinClosed();
+  }
+}
+
 async function onOffice(event) {
   event.preventDefault();
   const form = event.target;
@@ -1503,6 +2036,11 @@ function route() {
   if (hash === "sample" && config.sample) return openSample();
   if (hash === "help") return renderHelp();
   if (hash === "office") return renderOffice();
+  if (hash === "join") return renderJoin();
+  if (hash === "event") {
+    show("event");
+    return loadRanking();
+  }
   // 루트(/)와 #intro는 언제나 랜딩. 로그인했거나 체험 중이면 랜딩 위쪽 '내 리포트'로 홈(#home)에 간다
   if (hash === "" || hash === "intro") return renderIntro();
   // 샘플이 아닌 리포트·연결·홈은 로그인(또는 로그인 없이 사용하기)이 필요하다 (샘플 리포트 주소는 그냥 열린다)
@@ -1524,6 +2062,8 @@ function route() {
 
 async function init() {
   rememberDiscount();
+  rememberSource();
+  loadRanking();
   loadGuest();
   [config, providers] = await Promise.all([
     api("/api/config"),
@@ -1531,6 +2071,7 @@ async function init() {
     refreshMe(),
   ]);
   initAnalytics(config.ga_id);
+  startCountdown();
   initMetaPixel(config.meta_pixel_id);
   $("#contact-link").href =
     `mailto:${config.contact_email}?subject=${encodeURIComponent("[IDly 문의]")}`;
@@ -1545,6 +2086,52 @@ async function init() {
   form.addEventListener("submit", onConnect);
   $("#terms-form").addEventListener("submit", onTerms);
   $("#office-form").addEventListener("submit", onOffice);
+  $("#join-form").addEventListener("submit", onJoin);
+  $("#join-form").addEventListener("input", (e) => {
+    if (e.target.getAttribute("aria-invalid") === "true") clearJoinFieldError();
+    showError("#join-error", "");
+    renderJoinReady();
+  });
+  $("#join-form").addEventListener("change", (e) => {
+    if (e.target.name === "contact_type") {
+      setJoinContact(e.target.value);
+      joinForm().email.focus();
+    }
+    renderJoinReady();
+  });
+  $("#join-next").addEventListener("click", nextJoinStep);
+  $("#ev-pop-close").addEventListener("click", () => closeEventPop(false));
+  $("#ev-pop-today").addEventListener("click", () => closeEventPop(true));
+  $("#ev-pop .ev-pop-body").addEventListener("click", () => closeEventPop(false));
+  $("#ev-pop").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeEventPop(false);
+  });
+  $("#join-again").addEventListener("click", () => {
+    track("join_again");
+    resetJoin();
+    renderJoin();
+    showJoinStep(1);
+  });
+  // 위 뒤로 가기: 2단계부터는 앞 단계로, 1단계에서는 원래대로 앞 화면으로
+  $("#join-back").addEventListener("click", (e) => {
+    if (joinForm().hidden || joinStep <= 1) return;
+    e.preventDefault();
+    showJoinStep(joinStep - 1);
+  }, true);
+  watchRankStrips();
+  document.querySelectorAll("[data-rank-open]").forEach((b) =>
+    b.addEventListener("click", () => openRankSheet(b.dataset.gaLabel)),
+  );
+  $("#rank-close").addEventListener("click", () => closeLayer($("#rank-sheet")));
+  document.querySelectorAll("[data-fold]").forEach((button) =>
+    button.addEventListener("click", () => {
+      const body = document.getElementById(button.dataset.fold);
+      const open = body.hidden;
+      body.hidden = !open;
+      button.setAttribute("aria-expanded", String(open));
+      button.textContent = open ? "접기" : "자세히";
+    }),
+  );
   $("#about-form").addEventListener("submit", (e) => {
     e.preventDefault();
     saveAbout(aboutPicked);
