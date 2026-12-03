@@ -390,7 +390,7 @@ def poc_entry(body: PocEntry, request: Request):
             continue
         reason = _one_line(s.reason, 300)
         if len(reason) < POC_REASON_MIN:
-            raise ApiError(400, f"'{name}'에서 실망했던 점을 {POC_REASON_MIN}자 이상 적어 주세요.")
+            raise ApiError(400, f"'{name}' 후기를 {POC_REASON_MIN}자 이상 적어 주세요.")
         proofs.append(_proof(s.proof, name))
         services.append({"name": name, "reason": reason,
                          "instead": _one_line(s.instead, 100), "comeback": _one_line(s.comeback, 300)})

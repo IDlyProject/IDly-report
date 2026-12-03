@@ -1186,7 +1186,7 @@ function joinStepProblem(step) {
   const reasonMin = config.poc?.reason_min || 20;
   const name = form.name.value.trim();
   if (step === 1 && !name) return ["써 봤던 서비스 이름을 적어 주세요.", form.name];
-  if (step === 2 && joinReasonLen() < reasonMin) return [`'${name}'에서 실망했던 점을 ${reasonMin}자 이상 적어 주세요.`, form.reason];
+  if (step === 2 && joinReasonLen() < reasonMin) return [`'${name}' 후기를 ${reasonMin}자 이상 적어 주세요.`, form.reason];
   if (step === 3 && !joinProofBox?.proof) return [`'${name}'를 써 봤다는 캡처를 붙여 주세요.`, joinProofBox?.querySelector(".join-proof-pick")];
   if (step === 4 && !form.reward_other.value.trim()) return ["받고 싶은 구독권 이름을 적어 주세요.", form.reward_other];
   if (step === 5) {
@@ -1377,7 +1377,7 @@ function openRankSheet(label) {
   $("#rank-chart").scrollTop = 0;
 }
 
-// 순위에서 서비스를 고르면 이름 칸을 채우고 바로 실망한 점(단계 2)으로 간다
+// 순위에서 서비스를 고르면 이름 칸을 채우고 바로 후기(단계 2)로 간다
 function prefillService(name) {
   joinForm().name.value = name;
   renderRankChart();
