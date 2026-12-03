@@ -1266,8 +1266,7 @@ function setJoinContact(kind, keepValue = false) {
 }
 
 let joinPrefill = null;
-let ranking = { participants: 0, services: [] };
-const RANK_SHOW_TOTAL = 10; // 참여자가 이만큼은 돼야 '○명 참여'를 보여 준다 (너무 적으면 오히려 비어 보인다)
+let ranking = { services: [] }; // 후기 수(count)는 순위를 매길 때만 쓰고 화면에는 보여 주지 않는다 (사용자 요청)
 
 async function loadRanking() {
   try {
@@ -1323,7 +1322,7 @@ function rankChip(s, i) {
   // 아직 아무도 안 적었으면(0명) 1위 표시를 하지 않는다
   const top = soleLeader(s);
   const chip = el("span", top ? "rank-chip top" : "rank-chip");
-  chip.append(el("b", "rank-no", String(rankOf(s))), serviceIcon(s.name, s.domain), el("span", "rank-name", s.name), el("span", "rank-count", `${s.count}명`));
+  chip.append(el("b", "rank-no", String(rankOf(s))), serviceIcon(s.name, s.domain), el("span", "rank-name", s.name));
   return chip;
 }
 
@@ -1338,8 +1337,6 @@ function renderRanking() {
     $(track).replaceChildren(...Array.from({ length: copies }, () => strip.map(rankChip)).flat());
     $(track).style.setProperty("--rank-dur", `${Math.max(16, strip.length * 4 * (copies / 2))}s`);
   }
-  $("#ld-rank-total").textContent =
-    ranking.participants >= RANK_SHOW_TOTAL ? `${ranking.participants.toLocaleString()}명 참여 중` : "";
   renderRankChart();
 }
 
@@ -1352,8 +1349,8 @@ function renderRankChart() {
       li.append(el("b", "rank-row-no", String(rankOf(s))), serviceIcon(s.name, s.domain));
       const body = el("div", "rank-row-body");
       const name = el("p", "rank-row-name", s.name);
-      const meta = el("p", "rank-row-meta", top ? `후기 ${s.count}명, 지금 1위` : `후기 ${s.count}명`);
-      body.append(name, meta);
+      body.append(name);
+      if (top) body.append(el("p", "rank-row-meta", "지금 1위"));
       const added = filled.has(serviceKey(s.name));
       const button = el("button", "rank-get", added ? "적는 중" : "후기 쓰기");
       button.dataset.label = added ? "적는 중" : "쓰기";
@@ -1371,10 +1368,6 @@ function renderRankChart() {
       return li;
     }),
   );
-  $("#rank-foot").textContent =
-    ranking.participants >= RANK_SHOW_TOTAL
-      ? `${ranking.participants.toLocaleString()}명이 남긴 후기 기준이에요. 1분마다 새로 세요.`
-      : "참여한 분들의 후기 기준이에요. 1분마다 새로 세요.";
 }
 
 function openRankSheet(label) {

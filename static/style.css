@@ -521,7 +521,6 @@ body.is-wide:not(.is-landing) { background: var(--bg); }
 .rank-chip.top { border-color: var(--accent-line); background: var(--accent-soft); }
 .rank-chip.top .rank-no { background: var(--accent); color: var(--on-main); }
 .rank-chip .rank-name { font-weight: 700; color: var(--ink); }
-.rank-chip .rank-count { font-size: 12px; color: var(--mute); font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
   .rank-track { animation: none; }
   .rank-marquee { overflow-x: auto; -webkit-mask-image: none; mask-image: none; }
@@ -587,7 +586,6 @@ body.is-wide:not(.is-landing) { background: var(--bg); }
 .rank-chip.top, .rank-chip.top .rank-no { border: 0; background: var(--ios-card); color: var(--ink); }
 .rank-chip .rank-icon { width: 36px; height: 36px; border-radius: 9px; font-size: 15px; }
 .rank-chip .rank-name { font-weight: 600; letter-spacing: -0.01em; }
-.rank-chip .rank-count { color: var(--ios-label-2); font-size: 13px; }
 .rank-icon.logo { border: 0.5px solid var(--ios-sep); }
 
 .rank-sheet .sheet { max-width: 520px; padding-top: 8px; border-radius: 14px 14px 0 0; }

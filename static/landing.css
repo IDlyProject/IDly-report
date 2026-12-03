@@ -322,9 +322,8 @@ body.is-landing .feedback-fab { right: 24px; bottom: 24px; }
     .ld-event-rule { grid-template-columns: minmax(0, 1fr); padding: 24px; }
 }
 .ld-rank-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; margin-bottom: 12px; }
-.ld-rank-total { font-size: 0.875rem; font-weight: 600; color: var(--ld-muted); }
 .ld-rank-head .rank-more { margin-left: auto; }
-@media (max-width: 40rem) { .ld-rank-head h2 { flex: 1 1 auto; } .ld-rank-total { order: 3; flex-basis: 100%; } }
+@media (max-width: 40rem) { .ld-rank-head h2 { flex: 1 1 auto; } }
 .ld-start-count { margin-top: 12px !important; font-size: 0.875rem; color: var(--ld-ink-2); }
 .ld-start-count .poc-count-time { font-size: 1.125rem; color: var(--ld-navy); }
 .ld-banner .ld-banner-count { color: var(--ld-on-dark); }
@@ -415,8 +414,7 @@ body.is-landing .feedback-fab { right: 24px; bottom: 24px; }
 
 /* 순위 */
 .evp-rank { display: grid; gap: 12px; padding: 4px 0 0; background: none; border-radius: 0; } /* 순위 띠는 카드 없이 바탕 위에 바로 (사용자 요청) */
-.evp-rank .ld-rank-total, .evp-rank .evp-note { padding: 0 8px; }
-.evp-rank .ld-rank-total:empty { display: none; }
+.evp-rank .evp-note { padding: 0 8px; }
 .evp-note { font-size: 0.875rem; color: var(--evp-mute); }
 
 /* 번호 목록 */
