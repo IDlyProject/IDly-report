@@ -328,7 +328,7 @@ body.is-landing .feedback-fab { right: 24px; bottom: 24px; }
 .ld-start-count .poc-count-time { font-size: 1.125rem; color: var(--ld-navy); }
 .ld-banner .ld-banner-count { color: var(--ld-on-dark); }
 .ld-banner .poc-count-time, .ld-banner .poc-count.soon .poc-count-time { font-size: 1.25rem; color: var(--ld-accent-bg); }
-.poc-closed .ld-start .ld-btn-main, .poc-closed .ev-cta, .poc-closed .ld-actions .ld-btn-white { pointer-events: none; opacity: 0.45; }
+.poc-closed .ev-cta, .poc-closed .ld-actions .ld-btn-white { pointer-events: none; opacity: 0.45; }
 .ld-start-title { padding-right: 64px; white-space: normal; }
 
 /* 이벤트 배너: 피그마 IDly_Product 'image 8·9'를 섞었다 (8: 밝은 바탕·오렌지 빛 번짐·가로 쿠폰, 9: EVENT·큰 제목 구성·빛줄기).
